@@ -5,6 +5,7 @@ use ratatui::layout::Rect;
 
 use crate::backend::WingetBackend;
 use crate::models::{OpResult, Operation, Package, PackageDetail, SourceFilter};
+use crate::quicksetup::{ScriptPackage, SetupScript};
 
 /// Stores UI layout regions for mouse hit-testing
 #[derive(Debug, Default, Clone)]
@@ -46,6 +47,9 @@ pub enum AppMessage {
         generation: u64,
         detail: PackageDetail,
     },
+    SetupPackagesLoaded {
+        packages: Vec<ScriptPackage>,
+    },
     OperationComplete(OpResult),
     StatusUpdate(String),
     Error(String),
@@ -56,6 +60,7 @@ pub enum AppMode {
     Search,
     Installed,
     Upgrades,
+    QuickSetup,
 }
 
 impl AppMode {
@@ -63,15 +68,17 @@ impl AppMode {
         match self {
             Self::Search => Self::Installed,
             Self::Installed => Self::Upgrades,
-            Self::Upgrades => Self::Search,
+            Self::Upgrades => Self::QuickSetup,
+            Self::QuickSetup => Self::Search,
         }
     }
 
     pub fn cycle_back(&self) -> Self {
         match self {
-            Self::Search => Self::Upgrades,
+            Self::Search => Self::QuickSetup,
             Self::Installed => Self::Search,
             Self::Upgrades => Self::Installed,
+            Self::QuickSetup => Self::Upgrades,
         }
     }
 
@@ -81,6 +88,7 @@ impl AppMode {
             Self::Search => "Search",
             Self::Installed => "Installed",
             Self::Upgrades => "Upgrades",
+            Self::QuickSetup => "Quick Setup",
         }
     }
 }
@@ -127,6 +135,13 @@ pub struct App {
     pub detail_cache: HashMap<String, PackageDetail>,
     /// Indices into filtered_packages that are selected for batch operations
     pub selected_packages: HashSet<usize>,
+    // ── Quick Setup state ──────────────────────────────────────────────
+    pub setup_scripts: Vec<SetupScript>,
+    pub setup_selected: usize,
+    pub setup_packages: Vec<ScriptPackage>,
+    pub setup_packages_loading: bool,
+    /// Indices of deselected packages (all selected by default)
+    pub setup_deselected: HashSet<usize>,
     pub backend: Arc<dyn WingetBackend>,
     pub message_tx: tokio::sync::mpsc::UnboundedSender<AppMessage>,
     pub message_rx: tokio::sync::mpsc::UnboundedReceiver<AppMessage>,
@@ -158,6 +173,11 @@ impl App {
             detail_generation: 0,
             detail_cache: HashMap::new(),
             selected_packages: HashSet::new(),
+            setup_scripts: Vec::new(),
+            setup_selected: 0,
+            setup_packages: Vec::new(),
+            setup_packages_loading: false,
+            setup_deselected: HashSet::new(),
             backend,
             message_tx,
             message_rx,
@@ -218,6 +238,7 @@ impl App {
                 }
                 AppMode::Installed => backend.list_installed(source_arg).await,
                 AppMode::Upgrades => backend.list_upgrades(source_arg).await,
+                AppMode::QuickSetup => Ok(Vec::new()),
             };
 
             match result {
@@ -285,6 +306,54 @@ impl App {
         });
     }
 
+    /// Load packages for the selected setup script asynchronously.
+    pub fn load_setup_packages(&mut self, script_idx: usize) {
+        let script = match self.setup_scripts.get(script_idx) {
+            Some(s) => s,
+            None => return,
+        };
+        let path = match &script.windows {
+            Some(p) => p.clone(),
+            None => {
+                self.setup_packages.clear();
+                self.setup_packages_loading = false;
+                self.setup_deselected.clear();
+                self.set_status(format!("{} — WSL only (no Windows packages)", script.name));
+                return;
+            }
+        };
+        self.setup_packages_loading = true;
+        self.setup_packages.clear();
+        self.setup_deselected.clear();
+        self.set_status(format!("Loading packages for {}...", script.name));
+        let tx = self.message_tx.clone();
+
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::quicksetup::fetch_script_packages(&path)
+            })
+            .await;
+
+            match result {
+                Ok(Ok(packages)) => {
+                    let _ = tx.send(AppMessage::SetupPackagesLoaded { packages });
+                }
+                Ok(Err(e)) => {
+                    let _ = tx.send(AppMessage::Error(e.to_string()));
+                    let _ = tx.send(AppMessage::SetupPackagesLoaded {
+                        packages: Vec::new(),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMessage::Error(e.to_string()));
+                    let _ = tx.send(AppMessage::SetupPackagesLoaded {
+                        packages: Vec::new(),
+                    });
+                }
+            }
+        });
+    }
+
     pub fn execute_operation(&self, op: Operation) {
         let backend = self.backend.clone();
         let tx = self.message_tx.clone();
@@ -311,6 +380,32 @@ impl App {
                     }
                     if failures.is_empty() {
                         Ok(format!("All {} packages upgraded successfully", total))
+                    } else {
+                        Err(anyhow::anyhow!(
+                            "{}/{} succeeded, {} failed: {}",
+                            total - failures.len(),
+                            total,
+                            failures.len(),
+                            failures.join("; ")
+                        ))
+                    }
+                }
+                Operation::BatchInstall { ids } => {
+                    let total = ids.len();
+                    let mut failures: Vec<String> = Vec::new();
+                    for (i, id) in ids.iter().enumerate() {
+                        let _ = tx.send(AppMessage::StatusUpdate(format!(
+                            "Installing {}/{}: {}...",
+                            i + 1,
+                            total,
+                            id
+                        )));
+                        if let Err(e) = backend.install(id, None).await {
+                            failures.push(format!("{}: {}", id, e));
+                        }
+                    }
+                    if failures.is_empty() {
+                        Ok(format!("All {} packages installed successfully", total))
                     } else {
                         Err(anyhow::anyhow!(
                             "{}/{} succeeded, {} failed: {}",
@@ -383,6 +478,19 @@ impl App {
                     self.detail = Some(merged);
                     self.detail_loading = false;
                 }
+                AppMessage::SetupPackagesLoaded { packages } => {
+                    self.setup_packages = packages;
+                    self.setup_packages_loading = false;
+                    self.setup_deselected.clear();
+                    let count = self.setup_packages.len();
+                    if count > 0 {
+                        self.set_status(format!(
+                            "{} package{} to install",
+                            count,
+                            if count == 1 { "" } else { "s" }
+                        ));
+                    }
+                }
                 AppMessage::OperationComplete(result) => {
                     // Invalidate cache for the affected package(s)
                     match &result.operation {
@@ -396,6 +504,11 @@ impl App {
                                 self.detail_cache.remove(id);
                             }
                             self.selected_packages.clear();
+                        }
+                        Operation::BatchInstall { ids } => {
+                            for id in ids {
+                                self.detail_cache.remove(id);
+                            }
                         }
                     }
                     if result.success {

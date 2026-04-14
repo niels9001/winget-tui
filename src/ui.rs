@@ -90,7 +90,8 @@ fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
     let tabs = [
         (AppMode::Search, "\u{25C7} Search"),     // ◇ Search
         (AppMode::Installed, "\u{25A3} Installed"), // ▣ Installed
-        (AppMode::Upgrades, "\u{25B3} Upgrades"),  // △ Upgrades
+        (AppMode::Upgrades, "\u{25B3} Upgrades"),   // △ Upgrades
+        (AppMode::QuickSetup, "\u{2605} Quick Setup"), // ★ Quick Setup
     ];
 
     // Calculate vertical center row (center within the logo height, not the spacing)
@@ -167,8 +168,13 @@ fn draw_main_content(f: &mut Frame, app: &mut App, area: Rect) {
     // Content starts after border (1) + padding (1) + header row (1)
     app.layout.list_content_y = chunks[0].y + 3;
 
-    draw_package_list(f, app, chunks[0]);
-    draw_detail_panel(f, app, chunks[1]);
+    if app.mode == AppMode::QuickSetup {
+        draw_setup_list(f, app, chunks[0]);
+        draw_setup_detail(f, app, chunks[1]);
+    } else {
+        draw_package_list(f, app, chunks[0]);
+        draw_detail_panel(f, app, chunks[1]);
+    }
 }
 
 fn draw_package_list(f: &mut Frame, app: &mut App, area: Rect) {
@@ -185,6 +191,7 @@ fn draw_package_list(f: &mut Frame, app: &mut App, area: Rect) {
                 "Upgrades".to_string()
             }
         }
+        AppMode::QuickSetup => "Quick Setup".to_string(),
     };
 
     let header_cells = if app.mode == AppMode::Upgrades {
@@ -296,6 +303,7 @@ fn draw_package_list(f: &mut Frame, app: &mut App, area: Rect) {
                 AppMode::Search => " No results found",
                 AppMode::Installed => " No packages found",
                 AppMode::Upgrades => " All packages are up to date!",
+                AppMode::QuickSetup => " Select categories to set up your machine",
             }
             .to_string(),
         )
@@ -507,6 +515,13 @@ fn draw_detail_panel(f: &mut Frame, app: &App, area: Rect) {
                     ]));
                 }
             }
+            AppMode::QuickSetup => {
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(" i ", theme::action_install()),
+                    Span::raw(" Install"),
+                ]));
+            }
         }
         // Open homepage hint when available
         if !detail.homepage.is_empty() {
@@ -537,6 +552,322 @@ fn draw_detail_panel(f: &mut Frame, app: &App, area: Rect) {
             .style(Style::default().fg(theme::TEXT_SECONDARY));
         f.render_widget(p, area);
     }
+}
+
+fn draw_setup_list(f: &mut Frame, app: &App, area: Rect) {
+    let is_focused = app.focus == FocusZone::PackageList;
+
+    let border_style = if is_focused {
+        theme::border_focused()
+    } else {
+        theme::border_unfocused()
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .title(format!(" Quick Setup ({}) ", app.setup_scripts.len()))
+        .title_style(theme::title())
+        .padding(ratatui::widgets::Padding::top(1));
+
+    if app.setup_scripts.is_empty() {
+        let p = Paragraph::new(" No setup scripts available")
+            .block(block)
+            .style(Style::default().fg(theme::TEXT_SECONDARY));
+        f.render_widget(p, area);
+        return;
+    }
+
+    // Build lines grouped by category
+    let mut lines: Vec<Line> = Vec::new();
+    let mut current_category = "";
+
+    for (i, script) in app.setup_scripts.iter().enumerate() {
+        // Category header
+        if script.category != current_category {
+            if !lines.is_empty() {
+                lines.push(Line::raw(""));
+            }
+            current_category = &script.category;
+            let label = crate::quicksetup::category_label(current_category);
+            lines.push(Line::from(Span::styled(
+                format!("  {}", label.to_uppercase()),
+                Style::default()
+                    .fg(theme::ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+
+        let is_selected = i == app.setup_selected;
+        let is_wsl_only = script.windows.is_none();
+
+        let prefix = if is_selected { "● " } else { "  " };
+        let icon = &script.icon;
+
+        let name_style = if is_selected {
+            theme::selected_row()
+        } else if is_wsl_only {
+            Style::default().fg(theme::TEXT_SECONDARY)
+        } else {
+            Style::default().fg(theme::TEXT_PRIMARY)
+        };
+
+        let mut spans = vec![
+            Span::styled(prefix, name_style),
+            Span::raw(format!("{} ", icon)),
+            Span::styled(&script.name, name_style),
+        ];
+
+        if is_wsl_only {
+            spans.push(Span::styled(
+                " (WSL only)",
+                Style::default().fg(theme::TEXT_SECONDARY),
+            ));
+        }
+
+        lines.push(Line::from(spans));
+
+        // Show description on the next line (dimmed)
+        lines.push(Line::from(vec![
+            Span::raw("     "),
+            Span::styled(
+                &script.description,
+                Style::default().fg(theme::TEXT_SECONDARY),
+            ),
+        ]));
+    }
+
+    let p = Paragraph::new(lines)
+        .block(block)
+        .scroll((
+            // Scroll to keep selected item visible
+            calculate_setup_scroll(app),
+            0,
+        ));
+    f.render_widget(p, area);
+}
+
+/// Calculate scroll offset to keep the selected setup script visible.
+fn calculate_setup_scroll(app: &App) -> u16 {
+    if app.setup_scripts.is_empty() {
+        return 0;
+    }
+
+    // Each script takes ~2 lines, plus category headers and spacing.
+    // Estimate the line position of the selected script.
+    let mut line_pos: u16 = 0;
+    let mut current_category = "";
+
+    for (i, script) in app.setup_scripts.iter().enumerate() {
+        if script.category != current_category {
+            if i > 0 {
+                line_pos += 1; // blank line before category
+            }
+            line_pos += 1; // category header
+            current_category = &script.category;
+        }
+        if i == app.setup_selected {
+            break;
+        }
+        line_pos += 2; // script name + description
+    }
+
+    // Keep at least 2 lines of context above
+    line_pos.saturating_sub(2)
+}
+
+fn draw_setup_detail(f: &mut Frame, app: &App, area: Rect) {
+    let is_focused = app.focus == FocusZone::DetailPanel;
+
+    let border_style = if is_focused {
+        theme::border_focused()
+    } else {
+        theme::border_unfocused()
+    };
+
+    let title = if app.setup_packages_loading {
+        format!(" {} Loading Packages... ", app.spinner())
+    } else {
+        " Script Details ".to_string()
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .title(title)
+        .title_style(theme::title())
+        .padding(ratatui::widgets::Padding::top(1));
+
+    let script = match app.setup_scripts.get(app.setup_selected) {
+        Some(s) => s,
+        None => {
+            let p = Paragraph::new("  No script selected")
+                .block(block)
+                .style(Style::default().fg(theme::TEXT_SECONDARY));
+            f.render_widget(p, area);
+            return;
+        }
+    };
+
+    let label_style = theme::detail_label();
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("  Name      ", label_style),
+            Span::raw(format!("{} {}", script.icon, script.name)),
+        ]),
+        Line::from(vec![
+            Span::styled("  Category  ", label_style),
+            Span::raw(crate::quicksetup::category_label(&script.category)),
+        ]),
+        Line::from(vec![
+            Span::styled("  ID        ", label_style),
+            Span::styled(&script.id, Style::default().fg(theme::INFO)),
+        ]),
+        Line::raw(""),
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                &script.description,
+                Style::default().fg(theme::TEXT_SECONDARY),
+            ),
+        ]),
+    ];
+
+    if script.windows.is_none() {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                "⚠ WSL only — not installable from Windows",
+                Style::default().fg(theme::DANGER),
+            ),
+        ]));
+    }
+
+    // Onboarding URL
+    lines.push(Line::raw(""));
+    lines.push(Line::from(vec![
+        Span::raw("  "),
+        Span::styled(
+            &script.onboarding_url,
+            Style::default()
+                .fg(theme::INFO)
+                .add_modifier(Modifier::UNDERLINED),
+        ),
+    ]));
+
+    // Packages section
+    lines.push(Line::raw(""));
+    if app.setup_packages_loading {
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                format!("{} Loading packages...", app.spinner()),
+                Style::default().fg(theme::ACCENT),
+            ),
+        ]));
+    } else if app.setup_packages.is_empty() {
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                "Press Enter to load packages",
+                Style::default().fg(theme::TEXT_SECONDARY),
+            ),
+        ]));
+    } else {
+        let selected_count =
+            app.setup_packages.len() - app.setup_deselected.len();
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  Packages ({}/{})",
+                selected_count,
+                app.setup_packages.len()
+            ),
+            label_style,
+        )));
+        lines.push(Line::raw(""));
+
+        for (i, pkg) in app.setup_packages.iter().enumerate() {
+            let is_deselected = app.setup_deselected.contains(&i);
+            let is_cursor = app.focus == FocusZone::DetailPanel && i == app.selected;
+            let checkbox = if is_deselected { "[ ]" } else { "[x]" };
+
+            let style = if is_cursor {
+                theme::selected_row()
+            } else if is_deselected {
+                Style::default().fg(theme::TEXT_SECONDARY)
+            } else {
+                Style::default().fg(theme::TEXT_PRIMARY)
+            };
+
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {} {} ", checkbox, pkg.id),
+                    style,
+                ),
+            ]));
+
+            if !pkg.description.is_empty() {
+                let desc_style = if is_cursor {
+                    style
+                } else {
+                    Style::default().fg(theme::TEXT_SECONDARY)
+                };
+                lines.push(Line::from(vec![
+                    Span::raw("      "),
+                    Span::styled(&pkg.description, desc_style),
+                ]));
+            }
+        }
+    }
+
+    // Action buttons
+    lines.push(Line::raw(""));
+
+    if script.windows.is_some() {
+        if !app.setup_packages.is_empty() {
+            let selected_count =
+                app.setup_packages.len() - app.setup_deselected.len();
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(" i ", theme::action_install()),
+                Span::raw(format!(" Install {} packages", selected_count)),
+            ]));
+            lines.push(Line::raw(""));
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(" Spc ", theme::action_key()),
+                Span::raw(" Toggle package"),
+            ]));
+            lines.push(Line::raw(""));
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(" a ", theme::action_key()),
+                Span::raw(" Select all / none"),
+            ]));
+            lines.push(Line::raw(""));
+        } else {
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(" Enter ", theme::action_key()),
+                Span::raw(" Load packages"),
+            ]));
+            lines.push(Line::raw(""));
+        }
+    }
+
+    lines.push(Line::from(vec![
+        Span::raw("  "),
+        Span::styled(" o ", theme::action_key()),
+        Span::raw(" Open onboarding guide"),
+    ]));
+
+    let p = Paragraph::new(lines)
+        .block(block)
+        .wrap(Wrap { trim: false });
+    f.render_widget(p, area);
 }
 
 fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {

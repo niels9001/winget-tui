@@ -4,6 +4,7 @@ use crossterm::event::{
 
 use crate::app::{App, AppMode, ConfirmDialog, FocusZone, InputMode};
 use crate::models::Operation;
+use crate::quicksetup;
 
 pub fn handle_events(app: &mut App) -> anyhow::Result<bool> {
     if !event::poll(std::time::Duration::from_millis(50))? {
@@ -84,6 +85,11 @@ fn handle_normal_mode(
     key: KeyCode,
     modifiers: KeyModifiers,
 ) -> anyhow::Result<bool> {
+    // QuickSetup mode has its own key handling for most actions
+    if app.mode == AppMode::QuickSetup {
+        return handle_quicksetup_mode(app, key, modifiers);
+    }
+
     match key {
         KeyCode::Char('q') | KeyCode::Esc => {
             app.should_quit = true;
@@ -296,6 +302,193 @@ fn handle_normal_mode(
     Ok(false)
 }
 
+fn handle_quicksetup_mode(
+    app: &mut App,
+    key: KeyCode,
+    modifiers: KeyModifiers,
+) -> anyhow::Result<bool> {
+    match key {
+        KeyCode::Char('q') | KeyCode::Esc => {
+            app.should_quit = true;
+        }
+        KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.should_quit = true;
+        }
+        KeyCode::Char('?') => {
+            app.show_help = !app.show_help;
+        }
+        KeyCode::Left => {
+            switch_view(app, app.mode.cycle_back());
+        }
+        KeyCode::Right => {
+            switch_view(app, app.mode.cycle());
+        }
+        KeyCode::Tab => {
+            app.focus = app.focus.toggle();
+        }
+        KeyCode::BackTab => {
+            app.focus = app.focus.toggle();
+        }
+
+        // Navigate scripts list (left panel) or packages list (right panel)
+        KeyCode::Up | KeyCode::Char('k') => {
+            if app.focus == FocusZone::PackageList {
+                if !app.setup_scripts.is_empty() {
+                    if app.setup_selected == 0 {
+                        app.setup_selected = app.setup_scripts.len() - 1;
+                    } else {
+                        app.setup_selected -= 1;
+                    }
+                }
+            } else {
+                // No action in detail panel for up/down yet
+            }
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if app.focus == FocusZone::PackageList {
+                if !app.setup_scripts.is_empty() {
+                    app.setup_selected = (app.setup_selected + 1) % app.setup_scripts.len();
+                }
+            }
+        }
+        KeyCode::PageUp => {
+            if app.focus == FocusZone::PackageList && !app.setup_scripts.is_empty() {
+                app.setup_selected = app.setup_selected.saturating_sub(10);
+            }
+        }
+        KeyCode::PageDown => {
+            if app.focus == FocusZone::PackageList && !app.setup_scripts.is_empty() {
+                app.setup_selected =
+                    (app.setup_selected + 10).min(app.setup_scripts.len().saturating_sub(1));
+            }
+        }
+        KeyCode::Home => {
+            if app.focus == FocusZone::PackageList && !app.setup_scripts.is_empty() {
+                app.setup_selected = 0;
+            }
+        }
+        KeyCode::End => {
+            if app.focus == FocusZone::PackageList && !app.setup_scripts.is_empty() {
+                app.setup_selected = app.setup_scripts.len() - 1;
+            }
+        }
+
+        // Enter: load packages for selected script
+        KeyCode::Enter => {
+            if !app.setup_scripts.is_empty() {
+                let idx = app.setup_selected;
+                app.load_setup_packages(idx);
+            }
+        }
+
+        // Search
+        KeyCode::Char('/') | KeyCode::Char('s') => {
+            switch_view(app, AppMode::Search);
+            app.input_mode = InputMode::Search;
+        }
+
+        // Space: toggle package selection in detail panel
+        KeyCode::Char(' ') => {
+            if !app.setup_packages.is_empty() {
+                // Cycle through packages — use a simple index based on deselected set
+                // Toggle the first available or use a cursor concept
+                // For simplicity, toggle based on number of deselected
+                // Actually, we need a package cursor for the detail panel
+                // Use `selected` field as the package cursor when focus is DetailPanel
+                if app.focus == FocusZone::DetailPanel {
+                    let idx = app.selected;
+                    if idx < app.setup_packages.len() {
+                        if app.setup_deselected.contains(&idx) {
+                            app.setup_deselected.remove(&idx);
+                        } else {
+                            app.setup_deselected.insert(idx);
+                        }
+                        // Move to next package
+                        if app.selected + 1 < app.setup_packages.len() {
+                            app.selected += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Select all / deselect all packages
+        KeyCode::Char('a') => {
+            if !app.setup_packages.is_empty() {
+                if app.setup_deselected.is_empty() {
+                    // Deselect all
+                    app.setup_deselected = (0..app.setup_packages.len()).collect();
+                } else {
+                    // Select all
+                    app.setup_deselected.clear();
+                }
+            }
+        }
+
+        // Install selected packages
+        KeyCode::Char('i') => {
+            if !app.setup_packages.is_empty() {
+                let ids: Vec<String> = app
+                    .setup_packages
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !app.setup_deselected.contains(i))
+                    .map(|(_, p)| p.id.clone())
+                    .collect();
+                if ids.is_empty() {
+                    app.set_status("No packages selected for install");
+                } else {
+                    let count = ids.len();
+                    app.confirm = Some(ConfirmDialog {
+                        message: format!(
+                            "Install {} package{} from {}?",
+                            count,
+                            if count == 1 { "" } else { "s" },
+                            app.setup_scripts
+                                .get(app.setup_selected)
+                                .map(|s| s.name.as_str())
+                                .unwrap_or("script")
+                        ),
+                        operation: Operation::BatchInstall { ids },
+                    });
+                }
+            } else {
+                app.set_status("Press Enter to load packages first");
+            }
+        }
+
+        // Open onboarding URL
+        KeyCode::Char('o') => {
+            if let Some(script) = app.setup_scripts.get(app.setup_selected) {
+                let url = script.onboarding_url.clone();
+                if open_url(&url) {
+                    app.set_status(format!("Opening {}...", url));
+                } else {
+                    app.set_status("Blocked: URL must start with http:// or https://");
+                }
+            }
+        }
+
+        // Refresh — reload manifest
+        KeyCode::Char('r') => {
+            app.setup_scripts = quicksetup::load_manifest().scripts;
+            app.setup_selected = 0;
+            app.setup_packages.clear();
+            app.setup_deselected.clear();
+            app.set_status(format!(
+                "{} setup scripts available",
+                app.setup_scripts.len()
+            ));
+        }
+
+        // Navigate packages in detail panel with up/down when focused
+        // (handled above via Up/Down)
+
+        _ => {}
+    }
+    Ok(false)
+}
+
 /// Switch the active view/mode, resetting selection and triggering a refresh
 fn switch_view(app: &mut App, new_mode: AppMode) {
     if new_mode == app.mode {
@@ -309,6 +502,17 @@ fn switch_view(app: &mut App, new_mode: AppMode) {
     // Invalidate any in-flight detail requests from the previous view
     app.detail_generation += 1;
     app.focus = FocusZone::PackageList;
+
+    if new_mode == AppMode::QuickSetup {
+        app.setup_scripts = quicksetup::load_manifest().scripts;
+        app.setup_selected = 0;
+        app.setup_packages.clear();
+        app.setup_deselected.clear();
+        app.loading = false;
+        app.set_status(format!("{} setup scripts available", app.setup_scripts.len()));
+        return;
+    }
+
     app.loading = true;
     app.set_status("Loading...");
     app.refresh_view();
