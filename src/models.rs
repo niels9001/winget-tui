@@ -120,7 +120,10 @@ pub enum Operation {
     Uninstall { id: String },
     Upgrade { id: String },
     BatchUpgrade { ids: Vec<String> },
+    #[allow(dead_code)]
     BatchInstall { ids: Vec<String> },
+    /// Apply a DSC configuration file via `winget configure`
+    ApplyConfiguration { name: String, script_path: String },
 }
 
 impl fmt::Display for Operation {
@@ -136,7 +139,8 @@ impl fmt::Display for Operation {
             Self::Uninstall { id } => write!(f, "Uninstalling {id}"),
             Self::Upgrade { id } => write!(f, "Upgrading {id}"),
             Self::BatchUpgrade { ids } => write!(f, "Batch upgrading {} packages", ids.len()),
-            Self::BatchInstall { ids } => write!(f, "Batch installing {} packages", ids.len()),
+            Self::BatchInstall { ids } => write!(f, "Applying configuration ({} packages)", ids.len()),
+            Self::ApplyConfiguration { name, .. } => write!(f, "Applying {name}"),
         }
     }
 }

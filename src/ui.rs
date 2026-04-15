@@ -59,6 +59,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_confirm_dialog(f, confirm);
     }
 
+    if let Some(info) = &app.info_dialog {
+        draw_info_dialog(f, info);
+    }
+
     if app.show_help {
         draw_help_overlay(f);
     }
@@ -554,7 +558,7 @@ fn draw_detail_panel(f: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-fn draw_setup_list(f: &mut Frame, app: &App, area: Rect) {
+fn draw_setup_list(f: &mut Frame, app: &mut App, area: Rect) {
     let is_focused = app.focus == FocusZone::PackageList;
 
     let border_style = if is_focused {
@@ -579,103 +583,85 @@ fn draw_setup_list(f: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
-    // Build lines grouped by category
-    let mut lines: Vec<Line> = Vec::new();
-    let mut current_category = "";
+    let header = Row::new(vec![
+        Cell::from("  Name").style(theme::table_header()),
+        Cell::from("Description").style(theme::table_header()),
+    ])
+    .height(1);
 
-    for (i, script) in app.setup_scripts.iter().enumerate() {
-        // Category header
-        if script.category != current_category {
-            if !lines.is_empty() {
-                lines.push(Line::raw(""));
-            }
-            current_category = &script.category;
-            let label = crate::quicksetup::category_label(current_category);
-            lines.push(Line::from(Span::styled(
-                format!("  {}", label.to_uppercase()),
+    let rows: Vec<Row> = app
+        .setup_scripts
+        .iter()
+        .enumerate()
+        .map(|(i, script)| {
+            let is_selected = i == app.setup_selected;
+            let is_wsl_only = script.windows.is_none();
+
+            let style = if is_selected {
+                theme::selected_row()
+            } else if is_wsl_only {
+                Style::default().fg(theme::TEXT_SECONDARY)
+            } else {
                 Style::default()
-                    .fg(theme::ACCENT)
-                    .add_modifier(Modifier::BOLD),
-            )));
-        }
+            };
 
-        let is_selected = i == app.setup_selected;
-        let is_wsl_only = script.windows.is_none();
+            let prefix = if is_selected { "\u{25CF} " } else { "  " };
 
-        let prefix = if is_selected { "● " } else { "  " };
-        let icon = &script.icon;
+            let name_text = if is_wsl_only {
+                format!("{}{} {} (WSL)", prefix, script.icon, script.name)
+            } else {
+                format!("{}{} {}", prefix, script.icon, script.name)
+            };
 
-        let name_style = if is_selected {
-            theme::selected_row()
-        } else if is_wsl_only {
-            Style::default().fg(theme::TEXT_SECONDARY)
-        } else {
-            Style::default().fg(theme::TEXT_PRIMARY)
-        };
+            Row::new(vec![
+                Cell::from(name_text),
+                Cell::from(Span::styled(
+                    &script.description,
+                    if is_selected {
+                        style
+                    } else {
+                        Style::default().fg(theme::TEXT_SECONDARY)
+                    },
+                )),
+            ])
+            .style(style)
+        })
+        .collect();
 
-        let mut spans = vec![
-            Span::styled(prefix, name_style),
-            Span::raw(format!("{} ", icon)),
-            Span::styled(&script.name, name_style),
-        ];
+    let widths = vec![
+        Constraint::Percentage(40),
+        Constraint::Percentage(60),
+    ];
 
-        if is_wsl_only {
-            spans.push(Span::styled(
-                " (WSL only)",
-                Style::default().fg(theme::TEXT_SECONDARY),
-            ));
-        }
-
-        lines.push(Line::from(spans));
-
-        // Show description on the next line (dimmed)
-        lines.push(Line::from(vec![
-            Span::raw("     "),
-            Span::styled(
-                &script.description,
-                Style::default().fg(theme::TEXT_SECONDARY),
-            ),
-        ]));
-    }
-
-    let p = Paragraph::new(lines)
+    let table = Table::new(rows, &widths)
+        .header(header)
         .block(block)
-        .scroll((
-            // Scroll to keep selected item visible
-            calculate_setup_scroll(app),
-            0,
-        ));
-    f.render_widget(p, area);
+        .row_highlight_style(theme::selected_row());
+
+    let mut state = TableState::default();
+    state.select(Some(app.setup_selected));
+    f.render_stateful_widget(table, area, &mut state);
+
+    // Scrollbar
+    if app.setup_scripts.len() > (area.height as usize).saturating_sub(3) {
+        let mut scrollbar_state =
+            ScrollbarState::new(app.setup_scripts.len()).position(app.setup_selected);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(Some("\u{25B2}"))
+            .end_symbol(Some("\u{25BC}"))
+            .track_symbol(Some("\u{2502}"))
+            .thumb_symbol("\u{2588}");
+        f.render_stateful_widget(
+            scrollbar,
+            area.inner(ratatui::layout::Margin {
+                vertical: 1,
+                horizontal: 0,
+            }),
+            &mut scrollbar_state,
+        );
+    }
 }
 
-/// Calculate scroll offset to keep the selected setup script visible.
-fn calculate_setup_scroll(app: &App) -> u16 {
-    if app.setup_scripts.is_empty() {
-        return 0;
-    }
-
-    // Each script takes ~2 lines, plus category headers and spacing.
-    // Estimate the line position of the selected script.
-    let mut line_pos: u16 = 0;
-    let mut current_category = "";
-
-    for (i, script) in app.setup_scripts.iter().enumerate() {
-        if script.category != current_category {
-            if i > 0 {
-                line_pos += 1; // blank line before category
-            }
-            line_pos += 1; // category header
-            current_category = &script.category;
-        }
-        if i == app.setup_selected {
-            break;
-        }
-        line_pos += 2; // script name + description
-    }
-
-    // Keep at least 2 lines of context above
-    line_pos.saturating_sub(2)
-}
 
 fn draw_setup_detail(f: &mut Frame, app: &App, area: Rect) {
     let is_focused = app.focus == FocusZone::DetailPanel;
@@ -689,7 +675,7 @@ fn draw_setup_detail(f: &mut Frame, app: &App, area: Rect) {
     let title = if app.setup_packages_loading {
         format!(" {} Loading Packages... ", app.spinner())
     } else {
-        " Script Details ".to_string()
+        " Configuration Details ".to_string()
     };
 
     let block = Block::default()
@@ -740,7 +726,7 @@ fn draw_setup_detail(f: &mut Frame, app: &App, area: Rect) {
         lines.push(Line::from(vec![
             Span::raw("  "),
             Span::styled(
-                "⚠ WSL only — not installable from Windows",
+                "\u{26A0} WSL only \u{2014} not installable from Windows",
                 Style::default().fg(theme::DANGER),
             ),
         ]));
@@ -768,94 +754,89 @@ fn draw_setup_detail(f: &mut Frame, app: &App, area: Rect) {
                 Style::default().fg(theme::ACCENT),
             ),
         ]));
-    } else if app.setup_packages.is_empty() {
-        lines.push(Line::from(vec![
-            Span::raw("  "),
-            Span::styled(
-                "Press Enter to load packages",
-                Style::default().fg(theme::TEXT_SECONDARY),
-            ),
-        ]));
-    } else {
-        let selected_count =
-            app.setup_packages.len() - app.setup_deselected.len();
-        lines.push(Line::from(Span::styled(
-            format!(
-                "  Packages ({}/{})",
-                selected_count,
-                app.setup_packages.len()
-            ),
-            label_style,
-        )));
+    } else if !app.setup_packages.is_empty() {
+        let divider = Line::from(Span::styled(
+            format!("  {}", "─".repeat((area.width as usize).saturating_sub(4))),
+            Style::default().fg(theme::ACCENT_DIM),
+        ));
+
+        let apps: Vec<_> = app
+            .setup_packages
+            .iter()
+            .filter(|p| p.kind == crate::quicksetup::ResourceKind::App)
+            .collect();
+        let settings: Vec<_> = app
+            .setup_packages
+            .iter()
+            .filter(|p| p.kind == crate::quicksetup::ResourceKind::Setting)
+            .collect();
+
+        lines.push(divider.clone());
         lines.push(Line::raw(""));
 
-        for (i, pkg) in app.setup_packages.iter().enumerate() {
-            let is_deselected = app.setup_deselected.contains(&i);
-            let is_cursor = app.focus == FocusZone::DetailPanel && i == app.selected;
-            let checkbox = if is_deselected { "[ ]" } else { "[x]" };
-
-            let style = if is_cursor {
-                theme::selected_row()
-            } else if is_deselected {
-                Style::default().fg(theme::TEXT_SECONDARY)
-            } else {
-                Style::default().fg(theme::TEXT_PRIMARY)
-            };
-
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!("  {} {} ", checkbox, pkg.id),
-                    style,
-                ),
-            ]));
-
-            if !pkg.description.is_empty() {
-                let desc_style = if is_cursor {
-                    style
-                } else {
-                    Style::default().fg(theme::TEXT_SECONDARY)
-                };
+        if !apps.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("  Apps ({})", apps.len()),
+                label_style,
+            )));
+            lines.push(Line::raw(""));
+            for pkg in &apps {
                 lines.push(Line::from(vec![
-                    Span::raw("      "),
-                    Span::styled(&pkg.description, desc_style),
+                    Span::raw("  "),
+                    Span::styled(&pkg.id, Style::default().fg(theme::INFO)),
                 ]));
+                if !pkg.description.is_empty() {
+                    lines.push(Line::from(vec![
+                        Span::raw("    "),
+                        Span::styled(
+                            &pkg.description,
+                            Style::default().fg(theme::TEXT_SECONDARY),
+                        ),
+                    ]));
+                }
             }
         }
+
+        if !settings.is_empty() {
+            if !apps.is_empty() {
+                lines.push(Line::raw(""));
+            }
+            lines.push(Line::from(Span::styled(
+                format!("  Settings ({})", settings.len()),
+                label_style,
+            )));
+            lines.push(Line::raw(""));
+            for pkg in &settings {
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(&pkg.id, Style::default().fg(theme::ACCENT)),
+                ]));
+                if !pkg.description.is_empty() {
+                    lines.push(Line::from(vec![
+                        Span::raw("    "),
+                        Span::styled(
+                            &pkg.description,
+                            Style::default().fg(theme::TEXT_SECONDARY),
+                        ),
+                    ]));
+                }
+            }
+        }
+
+        lines.push(Line::raw(""));
+        lines.push(divider);
     }
 
     // Action buttons
     lines.push(Line::raw(""));
 
     if script.windows.is_some() {
-        if !app.setup_packages.is_empty() {
-            let selected_count =
-                app.setup_packages.len() - app.setup_deselected.len();
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(" i ", theme::action_install()),
-                Span::raw(format!(" Install {} packages", selected_count)),
-            ]));
-            lines.push(Line::raw(""));
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(" Spc ", theme::action_key()),
-                Span::raw(" Toggle package"),
-            ]));
-            lines.push(Line::raw(""));
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(" a ", theme::action_key()),
-                Span::raw(" Select all / none"),
-            ]));
-            lines.push(Line::raw(""));
-        } else {
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(" Enter ", theme::action_key()),
-                Span::raw(" Load packages"),
-            ]));
-            lines.push(Line::raw(""));
-        }
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(" i ", theme::action_install()),
+            Span::raw(" Apply configuration"),
+        ]));
+        lines.push(Line::raw(""));
     }
 
     lines.push(Line::from(vec![
@@ -863,6 +844,15 @@ fn draw_setup_detail(f: &mut Frame, app: &App, area: Rect) {
         Span::styled(" o ", theme::action_key()),
         Span::raw(" Open onboarding guide"),
     ]));
+
+    if script.windows.is_some() {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(" g ", theme::action_key()),
+            Span::raw(" View script on GitHub"),
+        ]));
+    }
 
     let p = Paragraph::new(lines)
         .block(block)
@@ -983,6 +973,43 @@ fn draw_confirm_dialog(f: &mut Frame, confirm: &ConfirmDialog) {
             Span::raw(" No"),
         ]),
     ];
+
+    let p = Paragraph::new(lines)
+        .block(block)
+        .wrap(Wrap { trim: false });
+    f.render_widget(p, area);
+}
+
+fn draw_info_dialog(f: &mut Frame, info: &crate::app::InfoDialog) {
+    let area = centered_rect(55, 40, f.area());
+    f.render_widget(Clear, area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme::DANGER))
+        .title(format!(" {} ", info.title))
+        .title_style(
+            Style::default()
+                .fg(theme::DANGER)
+                .add_modifier(Modifier::BOLD),
+        )
+        .style(Style::default().bg(theme::SURFACE))
+        .padding(ratatui::widgets::Padding::top(1));
+
+    let mut lines = Vec::new();
+    for text_line in info.message.lines() {
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::raw(text_line.to_string()),
+        ]));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::from(vec![
+        Span::raw("  "),
+        Span::styled(" OK ", theme::action_key()),
+        Span::raw(" Press any key to dismiss"),
+    ]));
 
     let p = Paragraph::new(lines)
         .block(block)
