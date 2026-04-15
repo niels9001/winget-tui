@@ -106,6 +106,13 @@ pub struct ConfirmDialog {
     pub operation: Operation,
 }
 
+/// Informational dialog (dismiss with any key)
+#[derive(Debug, Clone)]
+pub struct InfoDialog {
+    pub title: String,
+    pub message: String,
+}
+
 pub struct App {
     pub mode: AppMode,
     pub input_mode: InputMode,
@@ -120,6 +127,7 @@ pub struct App {
     pub status_message: String,
     pub loading: bool,
     pub confirm: Option<ConfirmDialog>,
+    pub info_dialog: Option<InfoDialog>,
     pub show_help: bool,
     pub should_quit: bool,
     pub layout: LayoutRegions,
@@ -140,8 +148,6 @@ pub struct App {
     pub setup_selected: usize,
     pub setup_packages: Vec<ScriptPackage>,
     pub setup_packages_loading: bool,
-    /// Indices of deselected packages (all selected by default)
-    pub setup_deselected: HashSet<usize>,
     pub backend: Arc<dyn WingetBackend>,
     pub message_tx: tokio::sync::mpsc::UnboundedSender<AppMessage>,
     pub message_rx: tokio::sync::mpsc::UnboundedReceiver<AppMessage>,
@@ -164,6 +170,7 @@ impl App {
             status_message: "Loading...".to_string(),
             loading: false,
             confirm: None,
+            info_dialog: None,
             show_help: false,
             should_quit: false,
             layout: LayoutRegions::default(),
@@ -177,7 +184,6 @@ impl App {
             setup_selected: 0,
             setup_packages: Vec::new(),
             setup_packages_loading: false,
-            setup_deselected: HashSet::new(),
             backend,
             message_tx,
             message_rx,
@@ -317,14 +323,12 @@ impl App {
             None => {
                 self.setup_packages.clear();
                 self.setup_packages_loading = false;
-                self.setup_deselected.clear();
                 self.set_status(format!("{} — WSL only (no Windows packages)", script.name));
                 return;
             }
         };
         self.setup_packages_loading = true;
         self.setup_packages.clear();
-        self.setup_deselected.clear();
         self.set_status(format!("Loading packages for {}...", script.name));
         let tx = self.message_tx.clone();
 
@@ -416,6 +420,93 @@ impl App {
                         ))
                     }
                 }
+                Operation::ApplyConfiguration { name, script_path } => {
+                    let _ = tx.send(AppMessage::StatusUpdate(
+                        format!("Downloading {}...", name),
+                    ));
+
+                    // Fetch the DSC file via gh CLI to a temp file
+                    let api_path = format!(
+                        "repos/crutkas/QuickSetupScripts/contents/{}",
+                        script_path
+                    );
+                    let fetch_result = tokio::task::spawn_blocking(move || {
+                        let temp_dir = std::env::temp_dir();
+                        let temp_file = temp_dir.join("winget-tui-config.dsc.yaml");
+
+                        let output = std::process::Command::new("gh")
+                            .args(["api", &api_path, "--jq", ".content | @base64d"])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::piped())
+                            .stderr(std::process::Stdio::piped())
+                            .output()?;
+
+                        if !output.status.success() {
+                            let stderr = String::from_utf8_lossy(&output.stderr);
+                            anyhow::bail!("Failed to download config: {}", stderr.trim());
+                        }
+
+                        std::fs::write(&temp_file, &output.stdout)?;
+
+                        // Run winget configure — pipe all stdio to prevent
+                        // terminal conflicts with the TUI's raw mode
+                        let configure = std::process::Command::new("winget")
+                            .args([
+                                "configure",
+                                temp_file.to_str().unwrap_or(""),
+                                "--accept-configuration-agreements",
+                                "--disable-interactivity",
+                            ])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::piped())
+                            .stderr(std::process::Stdio::piped())
+                            .output()?;
+
+                        let _ = std::fs::remove_file(&temp_file);
+
+                        let stdout = String::from_utf8_lossy(&configure.stdout);
+
+                        // Parse results from output
+                        let result = crate::quicksetup::parse_configuration_output(&stdout);
+                        if result.failed == 0 && result.applied > 0 {
+                            Ok(format!("Configuration applied ({} items)", result.applied))
+                        } else if result.applied > 0 && result.failed > 0 {
+                            let mut msg = format!("{} applied, {} failed\n", result.applied, result.failed);
+                            for f in &result.failures {
+                                msg.push_str(&format!("\n  {}", f));
+                            }
+                            if result.needs_admin {
+                                msg.push_str("\n\nRun as Administrator for full setup.");
+                            }
+                            Err(anyhow::anyhow!("{}", msg))
+                        } else if result.needs_admin {
+                            Err(anyhow::anyhow!(
+                                "This configuration requires Administrator privileges"
+                            ))
+                        } else if configure.status.success() {
+                            Ok("Configuration applied successfully".to_string())
+                        } else {
+                            let stderr = String::from_utf8_lossy(&configure.stderr);
+                            let msg = if stderr.trim().is_empty() {
+                                stdout.trim().to_string()
+                            } else {
+                                stderr.trim().to_string()
+                            };
+                            let msg = if msg.len() > 200 {
+                                format!("{}...", &msg[..200])
+                            } else {
+                                msg
+                            };
+                            Err(anyhow::anyhow!("{}", msg))
+                        }
+                    })
+                    .await;
+
+                    match fetch_result {
+                        Ok(result) => result,
+                        Err(e) => Err(anyhow::anyhow!("Task failed: {}", e)),
+                    }
+                }
             };
 
             let op_result = match result {
@@ -481,7 +572,6 @@ impl App {
                 AppMessage::SetupPackagesLoaded { packages } => {
                     self.setup_packages = packages;
                     self.setup_packages_loading = false;
-                    self.setup_deselected.clear();
                     let count = self.setup_packages.len();
                     if count > 0 {
                         self.set_status(format!(
@@ -510,18 +600,24 @@ impl App {
                                 self.detail_cache.remove(id);
                             }
                         }
+                        Operation::ApplyConfiguration { .. } => {
+                            // No winget packages to invalidate
+                        }
                     }
                     if result.success {
                         self.set_status(format!("{} — done", result.operation));
                     } else {
-                        self.set_status(format!(
-                            "{} — failed: {}",
-                            result.operation, result.message
-                        ));
+                        self.set_status(format!("{} — failed", result.operation));
+                        self.info_dialog = Some(InfoDialog {
+                            title: format!("{} — failed", result.operation),
+                            message: result.message.clone(),
+                        });
                     }
                     self.loading = false;
-                    // Refresh the view after operation completes
-                    self.refresh_view();
+                    // Refresh the view after operation completes (skip for QuickSetup)
+                    if self.mode != AppMode::QuickSetup {
+                        self.refresh_view();
+                    }
                 }
                 AppMessage::Error(msg) => {
                     self.set_status(format!("Error: {msg}"));
@@ -624,5 +720,15 @@ mod tests {
             app.detail_generation, 1,
             "generation should advance for a normal id"
         );
+    }
+
+    #[test]
+    fn quicksetup_initial_state() {
+        let spy = SpyBackend::new();
+        let app = make_app(spy as Arc<dyn WingetBackend>);
+        assert!(app.setup_scripts.is_empty());
+        assert!(app.setup_packages.is_empty());
+        assert_eq!(app.setup_selected, 0);
+        assert!(!app.setup_packages_loading);
     }
 }

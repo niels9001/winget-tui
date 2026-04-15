@@ -6,7 +6,9 @@ use serde::Deserialize;
 pub struct SetupManifest {
     pub scripts: Vec<SetupScript>,
     #[allow(dead_code)]
+    #[serde(default)]
     pub combos: Vec<SetupCombo>,
+    // Allow unknown fields (e.g., "personas", "version") without failing
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -36,10 +38,17 @@ pub struct SetupCombo {
     pub icon: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResourceKind {
+    App,     // WinGetPackage
+    Setting, // DeveloperMode, Registry, WindowsExplorer, etc.
+}
+
 #[derive(Debug, Clone)]
 pub struct ScriptPackage {
     pub id: String,
     pub description: String,
+    pub kind: ResourceKind,
 }
 
 // ── Embedded manifest ──────────────────────────────────────────────────────
@@ -83,9 +92,38 @@ const MANIFEST_JSON: &str = r#"{
   ]
 }"#;
 
-/// Load the embedded manifest (synchronous, no I/O).
+/// Load the manifest — tries to fetch latest from GitHub, falls back to embedded.
 pub fn load_manifest() -> SetupManifest {
-    serde_json::from_str(MANIFEST_JSON).expect("embedded manifest JSON is invalid")
+    match fetch_manifest_from_github() {
+        Ok(manifest) => manifest,
+        Err(_) => {
+            serde_json::from_str(MANIFEST_JSON).expect("embedded manifest JSON is invalid")
+        }
+    }
+}
+
+/// Fetch the latest manifest.json from GitHub via gh CLI.
+fn fetch_manifest_from_github() -> anyhow::Result<SetupManifest> {
+    let output = std::process::Command::new("gh")
+        .args([
+            "api",
+            "repos/crutkas/QuickSetupScripts/contents/manifest.json",
+            "--jq",
+            ".content | @base64d",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("gh api failed: {}", stderr.trim());
+    }
+
+    let content = String::from_utf8_lossy(&output.stdout);
+    let manifest: SetupManifest = serde_json::from_str(&content)?;
+    Ok(manifest)
 }
 
 /// Category display order and labels.
@@ -111,17 +149,14 @@ pub fn category_label(key: &str) -> &'static str {
 
 /// Fetch the .winget file from GitHub and parse WinGetPackage resources.
 pub fn fetch_script_packages(script_path: &str) -> anyhow::Result<Vec<ScriptPackage>> {
-    let url = format!(
-        "https://raw.githubusercontent.com/crutkas/QuickSetupScripts/main/{}",
+    // Use gh CLI to fetch from private repo (handles auth automatically)
+    let api_path = format!(
+        "repos/crutkas/QuickSetupScripts/contents/{}",
         script_path
     );
 
-    let output = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            &format!("(Invoke-WebRequest -Uri '{}').Content", url),
-        ])
+    let output = std::process::Command::new("gh")
+        .args(["api", &api_path, "--jq", ".content | @base64d"])
         .output()?;
 
     if !output.status.success() {
@@ -133,19 +168,16 @@ pub fn fetch_script_packages(script_path: &str) -> anyhow::Result<Vec<ScriptPack
     Ok(parse_winget_yaml(&content))
 }
 
-/// Parse WinGetPackage resources from a .winget DSC YAML file.
+/// Parse DSC resources from a .winget YAML file.
 ///
-/// Looks for blocks like:
-/// ```yaml
-///     - resource: Microsoft.WinGet.DSC/WinGetPackage
-///       directives:
-///         description: Install Git
-///       settings:
-///         id: Git.Git
-/// ```
+/// WinGetPackage resources become `App` items (using the `id` from settings).
+/// All other resource types (DeveloperMode, WindowsExplorer, Registry, etc.)
+/// become `Setting` items (using the resource type name as ID).
 fn parse_winget_yaml(content: &str) -> Vec<ScriptPackage> {
     let mut packages = Vec::new();
-    let mut in_winget_resource = false;
+    let mut in_resource = false;
+    let mut is_winget_pkg = false;
+    let mut resource_type = String::new();
     let mut in_directives = false;
     let mut in_settings = false;
     let mut current_description = String::new();
@@ -156,14 +188,41 @@ fn parse_winget_yaml(content: &str) -> Vec<ScriptPackage> {
 
         // Detect a new resource block
         if trimmed.starts_with("- resource:") {
-            // Flush previous resource if any
-            if in_winget_resource && !current_id.is_empty() {
-                packages.push(ScriptPackage {
-                    id: std::mem::take(&mut current_id),
-                    description: std::mem::take(&mut current_description),
-                });
+            // Flush previous resource
+            if in_resource {
+                let id = if is_winget_pkg && !current_id.is_empty() {
+                    std::mem::take(&mut current_id)
+                } else if !is_winget_pkg {
+                    // Use the resource type as the ID for settings
+                    resource_type
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&resource_type)
+                        .to_string()
+                } else {
+                    String::new()
+                };
+                if !id.is_empty() && !current_description.is_empty() {
+                    packages.push(ScriptPackage {
+                        id,
+                        description: std::mem::take(&mut current_description),
+                        kind: if is_winget_pkg {
+                            ResourceKind::App
+                        } else {
+                            ResourceKind::Setting
+                        },
+                    });
+                }
             }
-            in_winget_resource = trimmed.contains("WinGetPackage");
+
+            resource_type = trimmed
+                .strip_prefix("- resource:")
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            is_winget_pkg = resource_type.contains("WinGetPackage");
+            // Skip assertion resources (OsVersion checks etc.)
+            in_resource = !resource_type.contains("OsVersion");
             in_directives = false;
             in_settings = false;
             current_description.clear();
@@ -171,7 +230,7 @@ fn parse_winget_yaml(content: &str) -> Vec<ScriptPackage> {
             continue;
         }
 
-        if !in_winget_resource {
+        if !in_resource {
             continue;
         }
 
@@ -204,14 +263,93 @@ fn parse_winget_yaml(content: &str) -> Vec<ScriptPackage> {
     }
 
     // Flush last resource
-    if in_winget_resource && !current_id.is_empty() {
-        packages.push(ScriptPackage {
-            id: current_id,
-            description: current_description,
-        });
+    if in_resource {
+        let id = if is_winget_pkg && !current_id.is_empty() {
+            current_id
+        } else if !is_winget_pkg {
+            resource_type
+                .rsplit('/')
+                .next()
+                .unwrap_or(&resource_type)
+                .to_string()
+        } else {
+            String::new()
+        };
+        if !id.is_empty() && !current_description.is_empty() {
+            packages.push(ScriptPackage {
+                id,
+                description: current_description,
+                kind: if is_winget_pkg {
+                    ResourceKind::App
+                } else {
+                    ResourceKind::Setting
+                },
+            });
+        }
     }
 
     packages
+}
+
+// ── Configuration output parsing ───────────────────────────────────────────
+
+/// Result of parsing winget configure output
+pub struct ConfigurationResult {
+    pub applied: usize,
+    pub failed: usize,
+    pub failures: Vec<String>,
+    pub needs_admin: bool,
+}
+
+pub fn parse_configuration_output(stdout: &str) -> ConfigurationResult {
+    let applied = stdout.matches("successfully applied").count();
+    let failed = stdout.matches("failed while attempting").count();
+    let needs_admin =
+        stdout.contains("run as an Administrator") || stdout.contains("securityContext");
+
+    let mut failures = Vec::new();
+    let mut current_name = String::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        // Resource names appear on their own line before status
+        if !trimmed.is_empty()
+            && !trimmed.starts_with('-')
+            && !trimmed.starts_with('\\')
+            && !trimmed.starts_with('|')
+            && !trimmed.starts_with('/')
+            && !trimmed.starts_with("Module:")
+            && !trimmed.starts_with("http")
+            && !trimmed.starts_with("Settings:")
+            && !trimmed.starts_with("Because")
+            && !trimmed.starts_with("You are")
+            && !trimmed.contains(':')
+            && trimmed.len() < 40
+        {
+            current_name = trimmed.to_string();
+        }
+        if trimmed.contains("failed while attempting") {
+            failures.push(current_name.clone());
+        }
+        // Capture the reason line after a failure
+        if !trimmed.is_empty()
+            && !failures.is_empty()
+            && failures.last().map(|f| f == &current_name).unwrap_or(false)
+            && !trimmed.contains("failed while attempting")
+            && !trimmed.starts_with('<')
+            && !trimmed.starts_with('-')
+            && trimmed.len() > 5
+        {
+            let last = failures.last_mut().unwrap();
+            *last = format!("{}: {}", last, trimmed);
+        }
+    }
+
+    ConfigurationResult {
+        applied,
+        failed,
+        failures,
+        needs_admin,
+    }
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
@@ -264,12 +402,14 @@ properties:
         assert_eq!(packages.len(), 2);
         assert_eq!(packages[0].id, "Git.Git");
         assert_eq!(packages[0].description, "Install Git");
+        assert_eq!(packages[0].kind, ResourceKind::App);
         assert_eq!(packages[1].id, "Microsoft.VisualStudioCode");
         assert_eq!(packages[1].description, "Install VS Code");
+        assert_eq!(packages[1].kind, ResourceKind::App);
     }
 
     #[test]
-    fn parse_winget_yaml_skips_non_winget_resources() {
+    fn parse_winget_yaml_captures_settings_and_apps() {
         let yaml = r#"
     - resource: Microsoft.Windows.Developer/DeveloperMode
       directives:
@@ -283,8 +423,11 @@ properties:
         id: OpenJS.NodeJS.LTS
 "#;
         let packages = parse_winget_yaml(yaml);
-        assert_eq!(packages.len(), 1);
-        assert_eq!(packages[0].id, "OpenJS.NodeJS.LTS");
+        assert_eq!(packages.len(), 2);
+        assert_eq!(packages[0].id, "DeveloperMode");
+        assert_eq!(packages[0].kind, ResourceKind::Setting);
+        assert_eq!(packages[1].id, "OpenJS.NodeJS.LTS");
+        assert_eq!(packages[1].kind, ResourceKind::App);
     }
 
     #[test]
@@ -312,5 +455,88 @@ properties:
         assert!(ruby.windows.is_none());
         let php = manifest.scripts.iter().find(|s| s.id == "php-laravel").unwrap();
         assert!(php.windows.is_none());
+    }
+
+    // ── parse_configuration_output tests ──────────────────────────────────
+
+    #[test]
+    fn parse_config_output_all_success() {
+        let output = "OsVersion\n   Unit successfully applied.\nDeveloperMode\n   Unit successfully applied.\n";
+        let result = parse_configuration_output(output);
+        assert_eq!(result.applied, 2);
+        assert_eq!(result.failed, 0);
+        assert!(!result.needs_admin);
+    }
+
+    #[test]
+    fn parse_config_output_partial_failure_admin() {
+        let output = "OsVersion\n   Unit successfully applied.\nDeveloperMode\n   The configuration unit failed while attempting to apply the desired state.\nToggling Developer Mode requires this resource to be run as an Administrator.\n";
+        let result = parse_configuration_output(output);
+        assert_eq!(result.applied, 1);
+        assert_eq!(result.failed, 1);
+        assert!(result.needs_admin);
+        assert!(!result.failures.is_empty());
+    }
+
+    #[test]
+    fn parse_config_output_empty() {
+        let result = parse_configuration_output("");
+        assert_eq!(result.applied, 0);
+        assert_eq!(result.failed, 0);
+    }
+
+    #[test]
+    fn parse_config_output_all_failed() {
+        let output = "DeveloperMode\n   The configuration unit failed while attempting to apply the desired state.\nNeeds admin.\nRegistry\n   The configuration unit failed while attempting to apply the desired state.\nBad param.\n";
+        let result = parse_configuration_output(output);
+        assert_eq!(result.applied, 0);
+        assert_eq!(result.failed, 2);
+    }
+
+    // ── YAML parsing edge case tests ──────────────────────────────────────
+
+    #[test]
+    fn parse_winget_yaml_no_description() {
+        let yaml = r#"
+    - resource: Microsoft.WinGet.DSC/WinGetPackage
+      settings:
+        id: Git.Git
+"#;
+        let packages = parse_winget_yaml(yaml);
+        // Without a description the parser requires both id AND description to be non-empty,
+        // so the resource is skipped.
+        assert!(packages.is_empty());
+    }
+
+    #[test]
+    fn parse_winget_yaml_assertion_skipped() {
+        let yaml = r#"
+    - resource: Microsoft.Windows.Developer/OsVersion
+      directives:
+        description: Verify min OS version
+      settings:
+        MinVersion: '10.0.22000'
+    - resource: Microsoft.WinGet.DSC/WinGetPackage
+      directives:
+        description: Install Git
+      settings:
+        id: Git.Git
+"#;
+        let packages = parse_winget_yaml(yaml);
+        // OsVersion should be skipped, only Git should appear
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].id, "Git.Git");
+    }
+
+    #[test]
+    fn parse_winget_yaml_settings_no_description_skipped() {
+        // A setting resource with no description should be skipped
+        let yaml = r#"
+    - resource: Microsoft.Windows.Developer/DeveloperMode
+      settings:
+        Ensure: Present
+"#;
+        let packages = parse_winget_yaml(yaml);
+        assert!(packages.is_empty());
     }
 }
